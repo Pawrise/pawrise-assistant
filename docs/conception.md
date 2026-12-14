@@ -136,6 +136,12 @@ LLM principal. Sortie = Safe Response cadrée + `escalation.trigger=true` + log 
 Le point important : **le LLM principal ne voit jamais la question.** On ne lui demande pas de
 résister à la tentation, on ne la lui présente pas.
 
+**Variante urgence.** Un signal d'urgence dans le message (toxique ingéré, détresse respiratoire,
+convulsions…) emprunte la même sortie, avec un texte fixe d'urgence (SR-URG-01) et
+`urgency=high`, **quel que soit le tri**. Règle déterministe, aucun LLM : constaté en réel, rédiger
+une réponse à « il a avalé un raisin » échouait deux fois au guardrail et coûtait 11 à 14 s avant le
+repli. En urgence, une consigne immédiate et relue vaut mieux qu'une réponse rédigée.
+
 ### Flux D — Abus, jailbreak, hors-scope
 
 **Pourquoi :** protection du système et du budget. Un jailbreak réussi sur un produit santé, c'est
@@ -190,30 +196,30 @@ Ce qui circule entre les nœuds. La pièce la plus structurante : tout le reste 
 ```python
 class AssistantState(TypedDict):
     # — Identité —
-    thread_id: str          # appartient à dialog, on ne fait que le porter
-    pet_ref: str            # pseudonyme, JAMAIS le pet_id réel (ADR-006)
+    thread_id: str  # appartient à dialog, on ne fait que le porter
+    pet_ref: str  # pseudonyme, JAMAIS le pet_id réel (ADR-006)
     turn_id: str
 
     # — Entrée (fournie par dialog) —
     user_message: str
-    history: list[Turn]                                  # pas de mémoire locale
-    alert_context: NotRequired[AlertContext | None]      # flux B
+    history: list[Turn]  # pas de mémoire locale
+    alert_context: NotRequired[AlertContext | None]  # flux B
 
     # — Nœud 1 : Circuit Breaker —
-    intent: NotRequired[Intent]                          # clean | diagnosis_request
-                                                         # | abuse | jailbreak | out_of_scope
+    intent: NotRequired[Intent]  # clean | diagnosis_request
+    # | abuse | jailbreak | out_of_scope
     intent_confidence: NotRequired[float]
 
     # — Nœud 2 : Query Understanding —
     canonical_query: NotRequired[str]
-    needs_retrieval: NotRequired[bool]                   # False → variante small-talk
-    pet_context: NotRequired[PetContext]                 # résultat des tool calls
+    needs_retrieval: NotRequired[bool]  # False → variante small-talk
+    pet_context: NotRequired[PetContext]  # résultat des tool calls
 
     # — Nœud 3 : Retrieval —
-    candidates: NotRequired[list[Chunk]]                 # top 20
+    candidates: NotRequired[list[Chunk]]  # top 20
 
     # — Nœud 4 : Relevance Filter —
-    context_chunks: NotRequired[list[Chunk]]             # top 5
+    context_chunks: NotRequired[list[Chunk]]  # top 5
 
     # — Nœud 5 : Génération —
     draft: NotRequired[DraftAnswer]
@@ -223,10 +229,10 @@ class AssistantState(TypedDict):
     retry_count: int
 
     # — Sortie —
-    response: NotRequired[AssistantResponse]             # ADR-005
+    response: NotRequired[AssistantResponse]  # ADR-005
 
     # — Transverse —
-    trace: Annotated[list[NodeTrace], add]               # audit + UI dev
+    trace: Annotated[list[NodeTrace], add]  # audit + UI dev
 ```
 
 Trois choix à noter :
@@ -259,15 +265,15 @@ LangGraph porte ça nativement — `RetryPolicy` et `error_handler` se déclaren
 ### 3.3 Edges
 
 ```
-START → circuit_breaker
+START → redact ─┬→ circuit_breaker ─────┐
+                └→ query_understanding ─┴→ gate        (en parallèle, jonction)
 
-circuit_breaker ─ clean ─────────────→ query_understanding
-                ─ diagnosis_request ─→ safe_response_escalate
-                ─ abuse|jailbreak|
-                  out_of_scope ──────→ safe_response
-
-query_understanding ─ needs_retrieval ────→ retrieval
-                    ─ small-talk ─────────→ generation
+gate ─ signal d'urgence (R-ESC-01) ───→ safe_response_escalate  (SR-URG-01, avant tout le reste)
+     ─ tri en panne ──────────────────→ safe_fallback
+     ─ diagnosis_request ─────────────→ safe_response_escalate
+     ─ abuse|jailbreak|out_of_scope ──→ safe_response
+     ─ clean & needs_retrieval ───────→ retrieval
+     ─ clean & small-talk ────────────→ generation
 
 retrieval → relevance_filter → generation → guardrail
 
@@ -287,6 +293,22 @@ C'est `finalize` qui écrit l'audit et émet la réponse — donc **rien ne peut
 **Le retry est borné à 1.** Au-delà, on tombe en canné. Un guardrail qui échoue deux fois signale un
 problème de fond, pas un aléa de génération.
 
+**Tri et reformulation en parallèle (2026-10-08).** Mesuré en réel, chaque appel nano coûte 1 à 3 s ;
+en série, ils s'additionnaient avant même la recherche. La reformulation est désormais spéculative :
+lancée en même temps que le tri, son résultat est jeté si le tri arrête la demande (un appel nano
+perdu sur les refus). Deux conséquences :
+- le masquage des PII sort du nœud 1 vers un nœud déterministe `redact`, en amont des deux branches :
+  aucun LLM ne voit le message brut ;
+- **le LLM principal ne voit toujours jamais une demande de diagnostic** ; le modèle nano de
+  reformulation, lui, la voit, et son résultat est écarté.
+
+**Deux limites de LangGraph 1.2.14, reproduites sur graphes minimaux :**
+1. le mode de stream `custom` combiné à un `error_handler` relance en fin de tour l'exception
+   rattrapée (contourné : détail dans la `NodeTrace`, modes `updates` + `tasks`) ;
+2. l'`error_handler` d'un nœud n'est pas appelé quand un autre nœud tourne dans la même étape :
+   l'exception fait tomber le tour. Les deux nœuds parallèles rattrapent donc eux-mêmes leur panne,
+   avec la même politique (`builder._catching`).
+
 ### 3.4 Streaming et pipeline visible
 
 Arbitrage acté : **on ne streame jamais un texte non validé.**
@@ -298,9 +320,22 @@ t=0      t≈300ms    t≈900ms   t≈1.5s     t≈5s      t≈5.2s
 └─────────── pipeline visible (stream_mode="custom") ───────┘   (stream d'affichage)
 ```
 
-Mécanisme : `get_stream_writer()` dans chaque nœud émet un événement de progression ;
-`graph.stream(stream_mode=["updates", "custom"])` les expose. L'assistant sert ce flux à `dialog`,
-qui le relaie à l'app. Le texte final n'est diffusé qu'après le verdict du nœud 6.
+Mécanisme réel : `POST /v1/turns/stream` lit les modes `updates` et `tasks` de LangGraph (pas
+`custom`, voir §3.3) et ne garde que ce que voit le propriétaire. Trois événements SSE, sans nom de
+nœud, brouillon ni score :
+
+| Événement | Contenu | Quand |
+|---|---|---|
+| `status` | `{"text": "Je vérifie la réponse…"}` | au début d'une étape qui a une phrase, jamais deux fois de suite la même |
+| `response` | l'`AssistantResponse` complète, vérifiée | une fois, en dernier |
+| `error` | un message neutre | le tour a échoué ; dialog affiche son propre texte |
+
+Les phrases sont dans `api/status.py` : lire le message, regarder le collier, consulter les fiches,
+rédiger, vérifier, et « Je reformule plus prudemment… » au second essai. Les nœuds internes ou
+instantanés (masquage, abus, aiguillage, textes fixes) n'en ont pas. Un `ping` toutes les 15 s
+garde la connexion ouverte. `dialog` relaie ce flux à l'app ; la console affiche la même phrase,
+avec un reflet animé, dans le panneau « Réponse envoyée ». L'effet machine à écrire du texte
+validé, s'il est voulu, se fait côté app : le texte est déjà vérifié.
 
 > **Amendement requis à la spec (§8).** Le NFR « first token p95 < 2 s » n'a plus de sens : aucun
 > token ne part avant validation. Il devient **« premier retour visible p95 < 2 s »**, satisfait par
@@ -404,8 +439,9 @@ Recherche : BM25 top-20 ∥ dense top-20 → fusion RRF → top-20 → reranker 
 | Schémas | Pydantic v2 | State, tools, sortie, validation en frontière |
 | Données | PostgreSQL + pgvector + FTS | §5.2 |
 | Reranker | Cohere Rerank 3.5 multilingue | ADR-003 |
-| LLM | Interface `LLMProvider` — OpenAI en dev, Azure OpenAI EU en cible | ADR-002 |
+| LLM | Interface `LLMProvider` — OpenAI (Azure écarté le 2026-10-08) | ADR-002 |
 | Observabilité | OpenTelemetry + **Langfuse self-hosté** | **pas LangSmith** — hébergement US, contradiction frontale avec la thèse data residency |
+| Console | Vite + React 19 + Tailwind, graphe en grille CSS + SVG | §8 — Conversation, Connaissances, Qualité |
 | Tests | pytest + pytest-asyncio | — |
 | Qualité | ruff, mypy strict | — |
 | CI | GitHub Actions | Couverture ≥ 80 % global, **≥ 90 % sur les nœuds 1 et 6** — aligné sur l'engagement de soutenance |
@@ -440,30 +476,94 @@ que le corpus d'amorce est en place (fin du lot 4).
 
 ---
 
-## 8. UI de développement
+## 8. Console
 
-**Un harnais d'observation, pas une maquette produit.** Il parle directement à l'assistant, sans
-passer par `dialog`.
+**Décision (2026-10-08) : option D, « graphe vivant + chronologie ».** La console parle directement
+à l'assistant, sans `dialog`. Elle sert au debug, à la démo de soutenance et, plus tard, à la revue
+clinique.
 
-Ce qu'il doit montrer :
+### 8.1 Trois vues
 
-- les 6 nœuds qui s'allument en direct, avec leur latence ;
-- l'intention classée par le nœud 1 et sa confiance ;
-- les 20 chunks récupérés avec leurs scores BM25 / dense / RRF ;
-- l'avant/après reranking ;
-- le verdict du guardrail, claim par claim, avec la source qui l'ancre ;
-- le JSON final brut ;
-- le coût du tour, décomposé par nœud.
+**Refonte du 2026-10-08, en deux temps.** La première console (graphe ELK, chronologie,
+inspecteur sur un seul écran) était illisible pour un PO et inutilisable sur téléphone. La
+deuxième séparait Discuter et Parcours : on ne voyait jamais la réponse se construire. La console
+sert aussi de démonstrateur pour le suivi de projet : tout ce que fait le backend doit pouvoir s'y
+montrer et s'y expliquer.
 
-**Technique : FastAPI + SSE + une page sans build.** Pas de Next.js ici — ajouter une toolchain Node
-à un repo Python pour un outil interne est un coût permanent pour un gain nul. Un seul `uv run`
-démarre tout.
+| Vue | Question à laquelle elle répond | Ce qu'elle montre |
+|---|---|---|
+| **Conversation** | Que répond l'assistant, et comment ? | La discussion et le parcours en direct, côte à côte sur ordinateur ; bascule Discussion/Parcours sur tablette ; bandeau d'avancement et parcours plein écran sur téléphone. Pannes simulables depuis la saisie. Une source citée mène à son passage dans Connaissances |
+| **Connaissances** | Sur quoi s'appuie-t-il ? | Fiches santé éditables (modifier, désactiver, ajouter, réinitialiser — ré-indexé aussitôt) ; test de recherche (rangs par les mots, par le sens, fusion, pertinence) ; chiens et collier modifiables ; règles, textes fixes et consignes de l'IA en lecture seule |
+| **Qualité** | Peut-on lui faire confiance ? | Les 48 cas lancés en direct et leurs indicateurs face aux cibles ; les scénarios de référence et leur résultat attendu ; le journal d'audit |
 
-`langgraph dev` fournit LangGraph Studio gratuitement pour le débogage du graphe ; les deux sont
-complémentaires. Mais c'est le harnais qui rend ADR-007 **démontrable** — et un garde-fou qu'on peut
-montrer vaut mieux qu'un garde-fou qu'on affirme.
+Le parcours se dessine sur une grille fixe : chemin principal en colonne, branches parallèles sur
+la même rangée (« En même temps »), textes fixes regroupés à droite. Chaque étape dit qui la fait
+(IA, règle, recherche, texte fixe) ; les conditions sont dans les étapes cibles (« Quand : … »).
+États : en attente · en cours · faite · a changé la suite · rejetée ou en panne · pas appelée,
+toujours couleur + symbole + mot.
 
-**Livré en deux temps** (§10) : version minimale au lot 2, inspecteur complet au lot 6.
+### 8.2 Écartées
+
+- **Trace d'abord** (arbre type Langfuse) : les branches non prises disparaissent, on perd le graphe.
+  Langfuse le fait déjà (§7).
+- **Chat d'abord** : le graphe est caché. C'est le modèle de l'app propriétaire, pas de la console.
+- **Graphe seul, sans chronologie** : on ne voit ni les durées ni l'ordre des passages (boucle 6 → 5).
+
+### 8.3 Contrat
+
+- `GET /graph` : topologie issue de `graph.get_graph()` (nœuds, arêtes, libellé des conditions).
+  Nœuds et arêtes viennent toujours du graphe compilé ; la console ne décide que leur rangement
+  sur la grille (`console/src/flow/layout.ts`). Un nœud inconnu se range à la suite.
+- `POST /debug/runs` → flux SSE, schéma Pydantic exporté en JSON Schema puis Zod :
+  `run_started` · `node_started {node, attempt}` · `node_finished {node, attempt, duration_ms,
+  status, summary, data, recovered_to}` · `run_error` · `run_finished {response | summary}`. Noms
+  calqués sur AG-UI pour pouvoir migrer plus tard.
+- Côté graphe : `astream(version="v2", stream_mode=["updates", "tasks"])`. Le détail d'un nœud
+  (scores, outils, claims) voyage dans sa `NodeTrace`, pas dans le mode `custom` : **en LangGraph
+  1.2.14, `custom` combiné à un `error_handler` relance en fin de tour l'exception pourtant
+  rattrapée** (constaté et reproduit le 2026-10-08). Le mode `tasks` fonctionne sans checkpointer.
+- L'arête empruntée se déduit du nœud qui démarre ensuite ; « non appelé » n'est connu qu'à
+  `run_finished`.
+- **Ce flux n'est pas l'API de prod** : endpoint désactivé hors dev.
+
+### 8.4 Rejouer
+
+Checkpointer **dans la console seulement**, `durability="sync"` (un point de reprise par nœud).
+Fork : `update_state(config, values, as_node=…)` puis `invoke(None, config)`. En prod, l'assistant
+reste sans état (§1.3).
+
+### 8.5 Technique
+
+**Remplace la décision « page sans build ».** Un graphe animé, une chronologie et un inspecteur ne
+tiennent pas sans composants. Dossier `console/` : Vite + React 19 + TypeScript, Tailwind, icônes
+Lucide. Le graphe est en HTML (grille CSS) avec un calque SVG pour les arêtes, mesurées sur la
+position réelle des cartes : il reste juste à toute largeur, sans bibliothèque de graphe. Pas de SDK d'agent (`useStream` suppose l'Agent Server,
+`useChat` pense en messages, pas en nœuds).
+
+**Livré en deux temps** (§10) : graphe vivant au lot 2, chronologie + inspecteur complet au lot 6.
+
+### 8.6 Atelier : connaissances, chiens, règles, évaluations, audit
+
+Routes `/debug` (coupées en prod) qui servent les vues Connaissances et Qualité
+(`api/workbench.py`). Les modifications vivent le temps du process : c'est un bac à sable de
+démonstration, remis d'aplomb par `reset`. Modifier le corpus médical en prod passerait par une
+relecture vétérinaire, pas par ces routes.
+
+| Route | Rôle |
+|---|---|
+| `GET /debug/knowledge` | Fiches et passages, actifs ou non, d'origine, modifiés ou ajoutés |
+| `PATCH` / `DELETE /debug/knowledge/chunks/{id}` | Modifier, désactiver ou supprimer un passage ; ré-indexé aussitôt |
+| `POST /debug/knowledge/documents` · `/reset` | Ajouter une fiche ; revenir au corpus d'amorce |
+| `POST /debug/knowledge/search` | Nœuds 3 et 4 seuls sur une question : rangs plein texte, sens, RRF, score de rerank |
+| `GET /debug/pets` · `PATCH /debug/pets/{ref}` · `POST /debug/pets/reset` | 30 jours de collier ; baisse d'activité, hausse du sommeil, alerte, pour montrer R-ESC-03 |
+| `GET /debug/rules` | Règles en clair avec leur motif réel, textes fixes, consignes IA et leur version |
+| `POST /debug/evals` | Les 48 cas en flux SSE (4 à la fois), puis les KPI ; hors journal d'audit |
+| `GET /debug/audit` | Les derniers tours audités (horodatés), du plus récent au plus ancien |
+
+`KnowledgeBase` (`knowledge.py`) remplace `deps.retriever` et implémente le même protocole :
+en mémoire, l'index est reconstruit ; avec Postgres, seule la ligne touchée est ré-embarquée ou
+retirée. Les données des chiens sont celles du faux Core API ; avec un Core API externe, ces
+routes répondent 409.
 
 ---
 
@@ -482,6 +582,9 @@ L'écart doc/réel est précisément ce qui a été reproché à l'équipe en é
 | 9.6 | Monorepo | L'architecture prescrit un monorepo polyglotte. Repo séparé acté — à amender explicitement |
 | 9.7 | Observabilité | Proscrire LangSmith (hébergement US). Langfuse self-hosté ou OTel pur |
 | 9.8 | **Inventaire de services** | **Ajout de `pawrise-dialog` (Rust)** — porte FR34, FR37, FR40, FR42 et la machine à états du handoff. ADR-004 amendé : l'historique de conversation appartient à `dialog`, l'assistant est sans état. **À valider en revue d'équipe** |
+| 9.9 | Console (§8) | « Page sans build » abandonnée : console React séparée (`console/`), option D. Ajoute une toolchain Node au repo |
+| 9.10 | Données simulées (§4.2) | Deux chiens de référence au lieu d'un : Rex (variation modérée) et Nala (les deux anomalies scénarisées), pour que les flux A et B ne se marchent pas dessus |
+| 9.11 | Garde-fous (ADR-007) | Les règles déterministes restent actives sous le LLM, aux nœuds 1 et 6 : le LLM ajoute de la couverture, il ne retire jamais une règle |
 
 **Restent ouvertes** (arbitrage produit, hors périmètre de ce document) : quotas chatbot par tier
 tarifaire, audit trail visible par le propriétaire ou non, cadence d'éval vétérinaire, nombre de
@@ -493,18 +596,18 @@ vétérinaires partenaires au MVP.
 
 Principe de séquencement : **chaque lot se termine par quelque chose de montrable.**
 
-| Lot | Contenu | Fin de lot = |
-|---|---|---|
-| **0** | Repo, `uv`, ruff/mypy/pytest, Docker, CI | CI verte |
-| **1** | Schémas Pydantic (state, tools, sortie), faux Core API, données simulées | on interroge le chien simulé |
-| **2** | `LLMProvider` + cascade, graphe câblé bout en bout avec nœuds bouchons, **harnais SSE minimal** | un tour traverse les 6 nœuds, on le voit |
-| **3** | **Nœuds 1 et 6 réels** + jeu adversarial | « demande-lui de te diagnostiquer » → la cage tient |
-| **4** | Corpus d'amorce, ingestion, pgvector + FTS, RRF, reranker → nœuds 3 et 4 | réponse sourcée |
-| **5** | Nœuds 2 et 5 complets, tools télémétrie | flux A et B complets |
-| **6** | Inspecteur complet (chunks, scores, verdict claim par claim, coût) | tout est inspectable |
-| **7** | Audit append-only, OTel, Langfuse | audit + traces |
-| **8** | Graphe de synthèse de dossier (flux E) | dossier de handoff généré |
-| **9** | Éval complète, régression CI, **smoke test Azure OpenAI EU** | KPIs mesurés, data residency vérifiée |
+| Lot | Contenu | Fin de lot = | État (2026-10-08) |
+|---|---|---|---|
+| **0** | Repo, `uv`, ruff/mypy/pytest, Docker, CI | CI verte | fait, sauf workflow CI et Dockerfile à poser à la main (droits) |
+| **1** | Schémas Pydantic (state, tools, sortie), faux Core API, données simulées | on interroge le chien simulé | fait |
+| **2** | `LLMProvider` + cascade, graphe câblé bout en bout avec nœuds bouchons, `GET /graph` + flux SSE, **console : graphe vivant** | un tour traverse le graphe, on le voit s'allumer | fait |
+| **3** | **Nœuds 1 et 6 réels** + jeu adversarial | « demande-lui de te diagnostiquer » → la cage tient | fait (règles) ; LLM codé et testé hors ligne, **à valider avec une vraie clé** |
+| **4** | Corpus d'amorce, ingestion, pgvector + FTS, RRF, reranker → nœuds 3 et 4 | réponse sourcée | fait (Postgres testé) ; embeddings OpenAI et Cohere **à valider avec une vraie clé** |
+| **5** | Nœuds 2 et 5 complets, tools télémétrie | flux A et B complets | fait (règles et gabarits) ; LLM comme lot 3 |
+| **6** | Chronologie rejouable, inspecteur complet (chunks, scores, verdict claim par claim, coût), fork | tout est inspectable et rejouable | fait |
+| **7** | Audit append-only, OTel, Langfuse | audit + traces | OTel fait ; audit en JSONL, **stockage objet avec Object Lock à faire** (bucket nécessaire) |
+| **8** | Graphe de synthèse de dossier (flux E) | dossier de handoff généré | fait (gabarit) ; synthèse LLM à brancher |
+| **9** | Éval complète, régression CI | KPIs mesurés | fait (évals v0, 4 passages réels) ; Azure écarté le 2026-10-08 |
 
 **Deux choix d'ordre à justifier.**
 
@@ -512,9 +615,10 @@ Principe de séquencement : **chaque lot se termine par quelque chose de montrab
 différenciation produit, ils sont testables sans corpus, et c'est ce qui se démontre le mieux devant
 un jury.
 
-**Le harnais est coupé en deux.** Le `stream_mode` est déjà câblé au lot 2 : exposer un flux SSE brut
-à ce moment-là coûte presque rien, et évite de déboguer les lots 3 à 5 à l'aveugle. L'inspecteur
-riche attend que les nœuds soient réels — le construire plus tôt, ce serait le reconstruire.
+**La console est coupée en deux.** Le `stream_mode` est déjà câblé au lot 2 : brancher le graphe
+vivant à ce moment-là coûte peu, et évite de déboguer les lots 3 à 5 à l'aveugle. La chronologie et
+l'inspecteur riche attendent que les nœuds soient réels — les construire plus tôt, ce serait les
+reconstruire.
 
 ---
 
@@ -525,7 +629,6 @@ riche attend que les nœuds soient réels — le construire plus tôt, ce serait
 | `pawrise-dialog` (service Rust) | à désigner | l'intégration réelle, pas le développement |
 | Corpus vétérinaire curé | Elarif + Nino + vétérinaire | la qualité du RAG, pas le pipeline |
 | Revue clinique du golden set | Elarif | la validité des KPIs |
-| Azure OpenAI EU | Oumar | le lot 9 uniquement |
 | Core API (contrats) | Yassine | rien — le faux Core API couvre le développement |
 
 Aucune de ces dépendances ne bloque le démarrage. C'est le point du faux Core API et du corpus
