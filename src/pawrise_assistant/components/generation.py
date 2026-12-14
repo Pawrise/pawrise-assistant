@@ -55,6 +55,7 @@ class Generator(Protocol):
         hardened: bool,
         faults: frozenset[str],
         small_talk: bool = False,
+        owner_placeholder: bool = False,
     ) -> DraftAnswer: ...
 
 
@@ -96,13 +97,17 @@ class TemplateGenerator:
         hardened: bool,
         faults: frozenset[str],
         small_talk: bool = False,
+        owner_placeholder: bool = False,
     ) -> DraftAnswer:
         if "llm_down" in faults:
             raise LLMUnavailable("fournisseur LLM injoignable (panne injectée)")
         name = pet.profile.name if pet and pet.profile else "votre chien"
         if small_talk:
+            # Le client remplace `{prenom}` par le prénom du propriétaire (il ne nous est pas envoyé).
+            owner = " {prenom}" if owner_placeholder else ""
             return DraftAnswer(
-                response_text=f"Avec plaisir ! Je reste là si vous remarquez autre chose chez {name}."
+                response_text=f"Avec plaisir{owner} ! Je reste là si vous remarquez autre chose "
+                f"chez {name}."
             )
 
         claims: list[Claim] = []

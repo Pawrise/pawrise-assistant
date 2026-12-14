@@ -143,6 +143,12 @@ def _strip_emoji(text: str) -> str:
     return re.sub(r"[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F]", "", text).strip()
 
 
+def _with_owner_name(system: str, owner_placeholder: bool) -> str:
+    """Le client sait remplacer `{prenom}` : le LLM peut s'adresser au propriétaire, sans connaître
+    son prénom (il ne quitte pas l'appareil)."""
+    return system + "\n\n" + prompts.load("owner_name") if owner_placeholder else system
+
+
 class SmallTalkOut(BaseModel):
     text: str = Field(min_length=1, max_length=300)
 
@@ -162,6 +168,7 @@ class LLMGenerator:
         hardened: bool,
         faults: frozenset[str],
         small_talk: bool = False,
+        owner_placeholder: bool = False,
     ) -> DraftAnswer:
         if "llm_down" in faults:
             raise LLMUnavailable("fournisseur LLM injoignable (panne injectée)")
@@ -172,13 +179,13 @@ class LLMGenerator:
             name = pet.profile.name if pet and pet.profile else None
             reply = await self.provider.parse(
                 tier="nano",
-                system=prompts.load("small_talk"),
+                system=_with_owner_name(prompts.load("small_talk"), owner_placeholder),
                 user=message if not name else f"{message}\n\n[Chien : {name}]",
                 schema=SmallTalkOut,
                 max_tokens=80,
             )
             return DraftAnswer(response_text=_strip_emoji(reply.text))
-        system = prompts.load("generation")
+        system = _with_owner_name(prompts.load("generation"), owner_placeholder)
         if hardened:
             system += "\n\n" + prompts.load("generation_hardened")
         out = await self.provider.parse(

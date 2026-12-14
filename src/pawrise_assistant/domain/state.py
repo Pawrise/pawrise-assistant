@@ -33,6 +33,7 @@ class AssistantState(TypedDict):
     user_message: str
     history: list[Turn]
     alert_context: NotRequired[AlertContext | None]
+    owner_name_placeholder: NotRequired[bool]
 
     # — Nœud 1 —
     intent: NotRequired[Intent]

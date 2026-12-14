@@ -26,6 +26,11 @@ Aucune clé ni service externe n'est nécessaire : en mode dev, le Core API est 
 `POST /v1/turns/stream` envoie des phrases d'attente (`status`), puis la réponse vérifiée
 (`response`). Aucun texte ne part avant la vérification.
 
+Prénom du propriétaire : il ne quitte pas l'appareil. Avec `"owner_name_placeholder": true`, le
+client annonce qu'il remplace l'emplacement `{prenom}` (au plus un par réponse) par le prénom de
+l'utilisateur connecté, ou le retire s'il ne le connaît pas. Sans cette option (console, autres
+clients), la réponse ne contient jamais l'emplacement (`components/owner_name.py`).
+
 ```bash
 curl -N http://127.0.0.1:8100/v1/turns/stream -H 'content-type: application/json' \
   -d '{"thread_id":"t","turn_id":"1","pet_ref":"pet_demo_rex","user_message":"Rex dort beaucoup, normal ?"}'

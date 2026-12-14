@@ -69,6 +69,7 @@ def initial_state(req: TurnRequest) -> AssistantState:
         "user_message": req.user_message,
         "history": list(req.history),
         "alert_context": req.alert_context,
+        "owner_name_placeholder": req.owner_name_placeholder,
         "retry_count": 0,
         "trace": [],
     }
