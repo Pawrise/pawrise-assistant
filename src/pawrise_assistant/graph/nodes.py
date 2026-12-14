@@ -17,6 +17,7 @@ from typing import Any
 
 from langgraph.runtime import Runtime
 
+from pawrise_assistant.components import owner_name
 from pawrise_assistant.components.guardrail import (
     GuardrailContext,
     escalation_rules,
@@ -244,6 +245,7 @@ async def generation(state: AssistantState, runtime: Runtime[Deps]) -> Update:
         hardened=hardened,
         faults=deps.faults,
         small_talk=not state.get("needs_retrieval", True),
+        owner_placeholder=state.get("owner_name_placeholder", False),
     )
     return {
         "draft": draft,
@@ -380,6 +382,8 @@ async def finalize(state: AssistantState, runtime: Runtime[Deps]) -> Update:
         escalation = urgent
     if escalation.urgency == "high":
         text = URGENT_PREFIX + text
+    # Prénom du propriétaire : l'emplacement ne sort que vers un client qui le remplace.
+    text = owner_name.finalize(text, client_substitutes=state.get("owner_name_placeholder", False))
     path = [t.node for t in state["trace"]] + ["finalize"]
     response = AssistantResponse(
         response_text=text,

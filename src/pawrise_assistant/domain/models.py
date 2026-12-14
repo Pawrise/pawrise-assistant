@@ -50,6 +50,11 @@ class TurnRequest(Frozen):
     user_message: str = Field(min_length=1, max_length=4000)
     history: list[Turn] = Field(default_factory=list)
     alert_context: AlertContext | None = None
+    owner_name_placeholder: bool = False
+    """Le client remplace `{prenom}` par le prénom du propriétaire, qu'il garde sur l'appareil.
+
+    Le prénom n'est jamais envoyé (minimisation, ADR-006). Sans cette option, la réponse ne
+    contient jamais l'emplacement (voir `components/owner_name.py`)."""
 
 
 # — Tools Core API (ADR-004) —
